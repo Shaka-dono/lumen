@@ -1,39 +1,73 @@
 name: Build Lumen
+
 on:
   push:
   workflow_dispatch:
+
 permissions:
   contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Estrai lo zip
+        with:
+          fetch-depth: 2
+
+      - name: Trova lo zip più recente
+        id: zip
         run: |
-          ZIP=$(ls -t *.zip | head -n 1)
-          unzip -o "$ZIP" -d src
-          echo "PROJ=$(dirname $(find src -name settings.gradle | head -n 1))" >> $GITHUB_ENV
+          Z=$(git diff-tree --no-commit-id --name-only -r HEAD | grep -i '\.zip$' | head -1)
+          [ -z "$Z" ] && Z=$(git ls-files '*.zip' | head -1)
+          [ -z "$Z" ] && { echo "Nessuno zip nel repository"; exit 1; }
+          echo "Uso: $Z"
+          echo "file=$Z" >> "$GITHUB_OUTPUT"
+
+      - name: Estrai
+        run: |
+          rm -rf src && mkdir src
+          unzip -q -o "${{ steps.zip.outputs.file }}" -d src
+          P=$(dirname "$(find src -name settings.gradle -not -path '*/build/*' | head -1)")
+          echo "PROJ=$P" >> "$GITHUB_ENV"
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: '17'
+
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
+          gradle-version: '8.7'
+
       - name: Compila
+        run: gradle -p "$PROJ" assembleRelease --no-daemon
+
+      - name: Prepara APK e versione
         run: |
-          cd "$PROJ"
-          echo "sdk.dir=$ANDROID_HOME" > local.properties
-          gradle assembleRelease --no-daemon
-          cp app/build/outputs/apk/release/app-release.apk $GITHUB_WORKSPACE/Lumen.apk
+          cp "$PROJ"/app/build/outputs/apk/release/*.apk lumen.apk
+          grep -m1 -oE 'versionCode +[0-9]+' "$PROJ/app/build.gradle" | grep -oE '[0-9]+' > version.txt
+          echo "Versione: $(cat version.txt)"
+
+      - name: Pubblica nella release "latest"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest lumen.apk version.txt --title "Lumen (versione $(cat version.txt))" --notes "Compilato da ${{ steps.zip.outputs.file }}" --latest
+
       - uses: actions/upload-artifact@v4
         with:
-          name: Lumen-APK
-          path: Lumen.apk
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: build-${{ github.run_number }}
-          name: Lumen ${{ github.run_number }}
-          files: Lumen.apk
-          make_latest: true
+          name: lumen-apk
+          path: lumen.apk
+
+      - name: Togli gli zip vecchi dal repository
+        run: |
+          KEEP="${{ steps.zip.outputs.file }}"
+          OLD=$(git ls-files '*.zip' | grep -vxF "$KEEP" || true)
+          [ -z "$OLD" ] && exit 0
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          echo "$OLD" | while read -r f; do git rm -q "$f"; done
+          git commit -m "Pulizia zip vecchi"
+          git push
